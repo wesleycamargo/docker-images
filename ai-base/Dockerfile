@@ -14,16 +14,15 @@ ENV HOME=/home/hermes \
     DISABLE_AUTOUPDATER=1
 WORKDIR /home/hermes
 
-# Retain the existing template's UID/GID and volume paths. Do not move /opt/data:
+# Preserve the development user ID and volume paths. Do not move /opt/data:
 # it is an inherited VOLUME, and the official runtime under /opt/hermes is sealed.
-RUN groupmod -g 1000 hermes \   
+RUN groupmod -g 1000 hermes \
     && usermod -u 1000 -g 1000 -d /home/hermes -s /bin/bash hermes \
     && install -d -o hermes -g hermes /home/hermes /home/hermes/.hermes \
        /home/hermes/.claude /home/hermes/.codex /home/hermes/.cache \
     && install -d -o hermes -g hermes -m 700 /tmp/hermes-runtime
 
 # Node, Python, Chromium and the browser bundles already come from upstream.
-# Keep the development-tool versions aligned with ai-devbox.
 RUN curl -fsSL https://packages.microsoft.com/config/debian/13/packages-microsoft-prod.deb \
         -o /tmp/packages-microsoft-prod.deb \
     && dpkg -i /tmp/packages-microsoft-prod.deb \
@@ -99,14 +98,20 @@ RUN install -d -o hermes -g hermes /home/hermes/.local \
     && ln -s /home/hermes/.claude/CLAUDE.md /home/hermes/.codex/AGENTS.md \
     && chown -h hermes:hermes /home/hermes/.codex/AGENTS.md /home/hermes/.codex/config.toml
 
+# Bake global skills into the image so new data volumes get them without a startup download.
+RUN --mount=type=cache,target=/tmp/npm-skills-cache,uid=1000,gid=1000 \
+    runuser -u hermes -- env CI=1 npm_config_cache=/tmp/npm-skills-cache \
+    npx --yes skills@latest add mattpocock/skills \
+        --global -a hermes-agent claude-code codex --skill '*' --copy --yes --quiet
+
 # The wrapper supplies the same runtime environment to Docker exec and shells,
 # including env -i; root invocations drop to hermes before touching user data.
-COPY --chmod=755 hermes_devbox.py /usr/local/lib/hermes_devbox.py
-RUN ln -sf /usr/local/lib/hermes_devbox.py /usr/local/bin/hermes \
-    && ln -sf /usr/local/lib/hermes_devbox.py /usr/local/bin/hermes-entrypoint \
-    && ln -sf /usr/local/lib/hermes_devbox.py /usr/local/bin/hermes-start-services \
-    && ln -sf /usr/local/lib/hermes_devbox.py /usr/local/bin/hermes-webapp-open \
-    && /opt/hermes/.venv/bin/python -m py_compile /usr/local/lib/hermes_devbox.py
+COPY --chmod=755 ai_base.py /usr/local/lib/ai_base.py
+RUN ln -sf /usr/local/lib/ai_base.py /usr/local/bin/hermes \
+    && ln -sf /usr/local/lib/ai_base.py /usr/local/bin/hermes-entrypoint \
+    && ln -sf /usr/local/lib/ai_base.py /usr/local/bin/hermes-start-services \
+    && ln -sf /usr/local/lib/ai_base.py /usr/local/bin/hermes-webapp-open \
+    && /opt/hermes/.venv/bin/python -m py_compile /usr/local/lib/ai_base.py
 RUN ln -s /opt/hermes/.venv/bin/hermes-acp /usr/local/bin/hermes-acp \
     && ln -s /opt/hermes/.venv/bin/hermes-agent /usr/local/bin/hermes-agent
 
@@ -115,6 +120,9 @@ RUN --network=none timeout 60 runuser -u hermes -- hermes --version </dev/null \
     && timeout 60 runuser -u hermes -- hermes webapp --build-only </dev/null \
     && timeout 30 runuser -u hermes -- claude --version </dev/null \
     && timeout 30 runuser -u hermes -- codex --version </dev/null \
+    && runuser -u hermes -- test -r "$HERMES_HOME/skills/tdd/SKILL.md" \
+    && runuser -u hermes -- test -r "$HOME/.claude/skills/tdd/SKILL.md" \
+    && runuser -u hermes -- test -r "$HOME/.agents/skills/tdd/SKILL.md" \
     && runuser -u hermes -- gh --version \
     && runuser -u hermes -- pwsh -NoLogo -NoProfile -NonInteractive -Command '$ErrorActionPreference = "Stop"; Import-Module Terminal-Icons; Import-Module Az.Accounts; Import-Module Pester; $mutex = [System.Threading.Mutex]::new($false, "HermesPSReadLineSmoke"); $mutex.Dispose()' \
     && node --version

@@ -1,10 +1,11 @@
 #!/opt/hermes/.venv/bin/python
-"""Image-owned devbox lifecycle and private VS Code Webapp opener.
+"""AI base image lifecycle and private VS Code Webapp opener.
 
 Only the integration snippets execute with Hermes dependencies; this module and
 all lifecycle/privilege/process boundaries use the Python standard library.
 """
 
+import fcntl
 import http.client
 import json
 import os
@@ -19,6 +20,7 @@ import urllib.parse
 import urllib.request
 
 
+from contextlib import contextmanager
 from pathlib import Path
 import pwd
 import shutil
@@ -35,7 +37,7 @@ SKILL_IDENTIFIER = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)+"
 )
 
-# Maintainer defaults: edit here, then mirror this helper to root .devcontainer/.
+# Default model and plugin settings for this image.
 DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
 DEFAULT_REASONING_EFFORT = "medium"
 FLOORPLAN_REPOSITORY = "haydenschmitty/floorplan"
@@ -179,7 +181,7 @@ if not isinstance(terminal, dict):
     raise ValueError("terminal must be a mapping")
 cwd = sys.argv[1]
 managed = sys.argv[2] == "1"
-if managed and not is_local_backend(terminal):
+if not is_local_backend(terminal):
     sys.exit(0)
 if "cwd" not in terminal or (managed and terminal["cwd"] != cwd):
     config["terminal"] = {**terminal, "cwd": cwd}
@@ -359,20 +361,32 @@ def run_hermes(args):
     return os.execvpe(official, [official, *args], env)
 
 
+@contextmanager
+def _private_directory(path, *, dir_fd=None, owner=None):
+    try:
+        os.mkdir(path, 0o700, dir_fd=dir_fd)
+    except FileExistsError:
+        pass
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, 0o700)
+        if owner is not None:
+            os.fchown(fd, owner.pw_uid, owner.pw_gid)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def entrypoint(args):
     user = pwd.getpwnam("hermes")
-
-    def prepare(path, mode=0o755):
-        path.mkdir(parents=True, exist_ok=True)
-        os.chmod(path, mode)
-        os.chown(path, user.pw_uid, user.pw_gid)
-
-    prepare(RUNTIME_TMP, 0o700)
+    with _private_directory(RUNTIME_TMP, owner=user):
+        pass
     data = HOME / ".hermes"
-    prepare(data)
-    for name in ("cron", "sessions", "logs", "pairing", "hooks", "image_cache",
-                 "audio_cache", "memories", "skills"):
-        prepare(data / name)
+    with _private_directory(data, owner=user) as data_fd:
+        for name in ("cron", "sessions", "logs", "pairing", "hooks", "image_cache",
+                     "audio_cache", "memories", "skills"):
+            with _private_directory(name, dir_fd=data_fd, owner=user):
+                pass
     try:
         prepare_skills_bootstrap(HOME)
     except ValueError:
@@ -400,7 +414,7 @@ def entrypoint(args):
         if (data / legacy).exists():
             print(f"hermes-entrypoint: legacy Hermes data notice: ~/.hermes/{legacy} is leftover from an older image and is unused; "
                   "active source is /opt/hermes. Remove old files manually only after review.")
-    user_command = ["runuser", "-u", "hermes", "--", "env", f"HOME={HOME}"]
+    user_command = ["/usr/sbin/runuser", "-u", "hermes", "--", "/usr/bin/env", f"HOME={HOME}"]
     try:
         result = subprocess.run([*user_command, "/usr/local/bin/hermes", "--version"],
                                 timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -425,13 +439,21 @@ def entrypoint(args):
     sys.stderr.flush()
     command = args or ["sleep", "infinity"]
     if command == ["sleep", "infinity"]:
-        return os.execvp("runuser", ["runuser", "-u", "hermes", "--", *command])
+        return os.execvp("/usr/sbin/runuser", ["/usr/sbin/runuser", "-u", "hermes", "--", *command])
     return os.execvp(command[0], command)
 
 
 def run_integration(code, *args):
     return subprocess.run([PYTHON, "-", *map(str, args)], input=code, text=True, capture_output=True,
                           cwd=RUNTIME, timeout=30)
+
+
+@contextmanager
+def _private_log(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        os.fchmod(fd, 0o600)  # The creation mode doesn't apply to reused logs.
+        yield stream
 
 
 def seed_codex_default_model(home):
@@ -446,7 +468,7 @@ def seed_codex_default_model(home):
         result = run_integration(CODEX_SEED)
         # Integration diagnostics stay in a private project log, never the terminal.
         log = home / ".hermes/logs/codex-seed.out"
-        with log.open("w") as stream:
+        with _private_log(log) as stream:
             stream.write(result.stdout)
             stream.write(result.stderr)
         if result.returncode == 0:
@@ -505,9 +527,14 @@ def process_running(pattern):
 
 
 def launch_service(args, *, cwd, log):
-    with log.open("w") as stream:
-        subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stream,
-                         stderr=subprocess.STDOUT, start_new_session=True)
+    with _private_log(log) as stream:
+        child = subprocess.Popen(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=stream,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        status = child.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        return
+    raise RuntimeError(f"Service exited during startup (status {status}); check {log.name}")
 
 
 def start_services():
@@ -515,8 +542,15 @@ def start_services():
         return 0
     workspace = devcontainer_workspace()
     home = Path(os.environ.get("HOME") or HOME)
+    with _private_directory(home / ".hermes") as data_fd:
+        with _private_directory("logs", dir_fd=data_fd) as logs_fd:
+            # Lock the directory through both service checks and startup probes.
+            fcntl.flock(logs_fd, fcntl.LOCK_EX)
+            return _start_services_locked(home, workspace)
+
+
+def _start_services_locked(home, workspace):
     logs = home / ".hermes/logs"
-    logs.mkdir(parents=True, exist_ok=True)
     cwd = workspace if workspace is not None else select_workspace()
     try:
         ensure_config_shapes()
